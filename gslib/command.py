@@ -214,6 +214,16 @@ def _GetTaskEstimationThreshold():
 # causing problems with infinite recursion, and it can be increased if needed.
 MAX_RECURSIVE_DEPTH = 5
 
+# How often, in seconds, the watchdog of a multi-process Apply call checks
+# whether a worker process has died.
+WORKER_LIVENESS_CHECK_INTERVAL = 2
+
+# A worker can die while holding no tasks. The remaining workers usually carry
+# on, but not when none are left, or when the dead worker held a lock they
+# need. After a worker has died, the watchdog stops gsutil if no live worker is
+# running a task and no task finishes for this many seconds.
+DEAD_WORKER_STALL_TIMEOUT = 60
+
 # Map from deprecated aliases to the current command and subcommands that
 # provide the same behavior.
 # TODO: Remove this map and deprecate old commands on 9/9/14.
@@ -245,6 +255,12 @@ global need_pool_or_done_cond, caller_id_finished_count, new_pool_needed
 global current_max_recursive_level, shared_vars_map, shared_vars_list_map
 global class_map, worker_checking_level_lock, failure_count, thread_stats
 global glob_status_queue, ui_controller, concurrent_compressed_upload_lock
+global tasks_in_flight
+
+# Serializes updates to this process's entry in tasks_in_flight. The entry is
+# written only by this process, so a process-local lock suffices, and unlike a
+# lock shared between processes it cannot be left held by a dead worker.
+_tasks_in_flight_lock = threading.Lock()
 
 
 def InitializeMultiprocessingVariables():
@@ -318,7 +334,7 @@ def InitializeMultiprocessingVariables():
   global need_pool_or_done_cond, caller_id_finished_count, new_pool_needed
   global current_max_recursive_level, shared_vars_map, shared_vars_list_map
   global class_map, worker_checking_level_lock, failure_count, glob_status_queue
-  global concurrent_compressed_upload_lock
+  global concurrent_compressed_upload_lock, tasks_in_flight
 
   manager = multiprocessing_context.Manager()
 
@@ -353,6 +369,12 @@ def InitializeMultiprocessingVariables():
 
   # Map from caller_id to the current number of completed tasks for that ID.
   caller_id_finished_count = AtomicDict(manager=manager)
+
+  # Map from worker process ID to the number of tasks that process has taken
+  # from its task queue but not yet finished, read by _WorkerWatchdog. This is
+  # a plain managed dict rather than an AtomicDict: the watchdog must never
+  # wait on a lock that a dead worker might hold.
+  tasks_in_flight = manager.dict()
 
   # Used as a way for the main thread to distinguish between being woken up
   # by another call finishing and being woken up by a call that needs a new set
@@ -423,7 +445,7 @@ def InitializeThreadingVariables():
   global need_pool_or_done_cond, call_completed_map, class_map, thread_stats
   global task_queues, caller_id_lock, caller_id_counter, glob_status_queue
   global worker_checking_level_lock, current_max_recursive_level
-  global concurrent_compressed_upload_lock
+  global concurrent_compressed_upload_lock, tasks_in_flight
   caller_id_counter = ProcessAndThreadSafeInt(False)
   caller_id_finished_count = AtomicDict()
   caller_id_lock = threading.Lock()
@@ -437,6 +459,7 @@ def InitializeThreadingVariables():
   shared_vars_list_map = AtomicDict()
   shared_vars_map = AtomicDict()
   thread_stats = AtomicDict()
+  tasks_in_flight = {}
   task_queues = []
   total_tasks = AtomicDict()
   worker_checking_level_lock = threading.Lock()
@@ -1839,6 +1862,14 @@ class Command(HelpProvider, GcloudStorageCommandMixin):
     if is_main_thread:
       ui_thread = UIThread(glob_status_queue, sys.stderr, ui_controller)
 
+    # If a worker process dies while holding tasks, those tasks never finish
+    # and the wait below would never end, so watch the workers from a separate
+    # thread: the main thread may itself be blocked on a lock the dead worker
+    # held.
+    watchdog = None
+    if process_count > 1 and is_main_thread:
+      watchdog = _WorkerWatchdog(caller_id)
+
     # Wait here until either:
     #   1. We're the main thread in the multi-process case, and someone needs
     #      a new consumer pool - in which case we create one and continue
@@ -1864,6 +1895,9 @@ class Command(HelpProvider, GcloudStorageCommandMixin):
         # otherwise, the notification can happen before we start waiting, in
         # which case we'll block forever.
         need_pool_or_done_cond.wait()
+
+    if watchdog:
+      watchdog.Stop()
 
     # We've completed all tasks (or excepted), so signal the UI thread to
     # terminate.
@@ -1965,6 +1999,7 @@ class Command(HelpProvider, GcloudStorageCommandMixin):
         # If we have no tasks to do and we're performing a blocking call, we
         # need a special signal to tell us to stop - otherwise, we block on
         # the call to task_queue.get() forever.
+        _AddTasksInFlight(1)
         worker_pool.AddTask(task)
         num_enqueued += 1
       else:
@@ -2405,6 +2440,11 @@ class WorkerThread(threading.Thread):
         self.worker_semaphore.release()
       self.shared_vars_updater.Update(caller_id, cls)
 
+      if self.worker_semaphore:
+        # This thread belongs to a worker process, which counted the task as
+        # in flight when it took it from the task queue.
+        _AddTasksInFlight(-1)
+
       # Even if we encounter an exception, we still need to claim that that
       # the function finished executing. Otherwise, we won't know when to
       # stop waiting and return results.
@@ -2422,14 +2462,27 @@ class WorkerThread(threading.Thread):
         continue
       caller_id = task.caller_id
 
-      # Get the instance of the command with the appropriate context.
-      cls = self.cached_classes.get(caller_id, None)
-      if not cls:
-        cls = copy.copy(class_map[caller_id])
-        cls.logger = CreateOrGetGsutilLogger(cls.command_name)
-        self.cached_classes[caller_id] = cls
+      try:
+        # Get the instance of the command with the appropriate context.
+        cls = self.cached_classes.get(caller_id, None)
+        if not cls:
+          cls = copy.copy(class_map[caller_id])
+          cls.logger = CreateOrGetGsutilLogger(cls.command_name)
+          self.cached_classes[caller_id] = cls
 
-      self.PerformTask(task, cls)
+        self.PerformTask(task, cls)
+      except Exception:  # pylint: disable=broad-except
+        if not self.worker_semaphore:
+          raise
+        # PerformTask handles errors from the task itself, so this is a failure
+        # of the parallelism framework (such as a lost connection to the
+        # multiprocessing manager), and this thread can no longer report its
+        # task as finished. Exit the worker process so that _WorkerWatchdog
+        # stops gsutil instead of letting it wait for the task forever.
+        sys.stderr.write('Worker process %d failed:\n%s' %
+                         (self.pid, traceback.format_exc()))
+        sys.stderr.flush()
+        os._exit(1)  # pylint: disable=protected-access
 
 
 class _ThreadStat(object):
@@ -2531,6 +2584,103 @@ class _SharedVariablesUpdater(object):
         # Update the globally-consistent value by simply increasing it by the
         # computed delta.
         shared_vars_map.Increment(key, delta)
+
+
+def _AddTasksInFlight(delta):
+  """Adds delta to this worker process's count of tasks in flight."""
+  pid = os.getpid()
+  with _tasks_in_flight_lock:
+    tasks_in_flight[pid] = tasks_in_flight.get(pid, 0) + delta
+
+
+class _WorkerWatchdog(threading.Thread):
+  """Stops gsutil when a worker process dies and its work can't finish.
+
+  Worker processes only exit when gsutil shuts down, so a worker that exits
+  during an Apply call has died: killed by a signal or by the OOM killer, or
+  exited by WorkerThread.run after an internal error. Tasks it held are never
+  marked finished, and the main thread would wait for them forever.
+
+  The main thread can't check for this itself: if the worker died holding one
+  of the locks shared between processes, the main thread blocks on that lock
+  before it gets the chance. So this thread reads only plain managed values,
+  and when the call can't finish it reports why and sends SIGTERM to gsutil,
+  whose handlers clean up and exit as they do after a CTRL-C.
+  """
+
+  def __init__(self, caller_id):
+    super(_WorkerWatchdog, self).__init__()
+    self.daemon = True
+    self.caller_id = caller_id
+    self.stop_event = threading.Event()
+    self.start()
+
+  def Stop(self):
+    self.stop_event.set()
+    self.join()
+
+  def run(self):
+    try:
+      self._Watch()
+    except Exception:  # pylint: disable=broad-except
+      # Most likely the manager process is gone, in which case the main thread
+      # fails too; nothing more can be checked from here.
+      pass
+
+  def _Watch(self):
+    last_finished_count = None
+    stalled_since = None
+    while not self.stop_event.wait(WORKER_LIVENESS_CHECK_INTERVAL):
+      dead_workers = []
+      any_live_worker_busy = False
+      for consumer_pool in consumer_pools:
+        for process in consumer_pool.processes:
+          in_flight = tasks_in_flight.get(process.pid, 0)
+          if process.exitcode is not None:
+            dead_workers.append((process, in_flight))
+          elif in_flight:
+            any_live_worker_busy = True
+      if not dead_workers:
+        continue
+
+      if any(in_flight for _, in_flight in dead_workers):
+        reason = 'Some operations did not complete.'
+      else:
+        # Read the counts directly, not through AtomicDict, whose lock a dead
+        # worker may hold.
+        finished_count = caller_id_finished_count.dict.get(self.caller_id)
+        if any_live_worker_busy or finished_count != last_finished_count:
+          stalled_since = time.time()
+        last_finished_count = finished_count
+        if time.time() - stalled_since < DEAD_WORKER_STALL_TIMEOUT:
+          continue
+        reason = ('No operation has finished in the %d seconds since.' %
+                  DEAD_WORKER_STALL_TIMEOUT)
+
+      if self.stop_event.is_set() or call_completed_map.dict.get(
+          self.caller_id):
+        return
+      self._StopGsutil(dead_workers, reason)
+      return
+
+  def _StopGsutil(self, dead_workers, reason):
+    descriptions = []
+    for process, in_flight in dead_workers:
+      if process.exitcode < 0:
+        description = 'process %d was killed by signal %d' % (
+            process.pid, -process.exitcode)
+      else:
+        description = 'process %d exited with status %d' % (process.pid,
+                                                             process.exitcode)
+      if in_flight:
+        description += ' while running %d task(s)' % in_flight
+      descriptions.append(description)
+    sys.stderr.write(
+        '\nCommandException: A parallel worker process died before all work '
+        'was finished (%s). %s Stopping gsutil; run the command again to '
+        'finish the work.\n' % ('; '.join(descriptions), reason))
+    sys.stderr.flush()
+    os.kill(os.getpid(), signal.SIGTERM)
 
 
 def _NotifyIfDone(caller_id, num_done):
